@@ -10,16 +10,22 @@ import type {
 import { createJobRunner } from '@tactus/commands/jobs';
 import type { NotifyConfig, ReportKindRegistry } from '@tactus/notify';
 import { checkRolePosture, type RoleKey } from '@tactus/db';
-import { importFlagsFromEnv } from '@tactus/import/api';
+import {
+  defaultImportRegistration,
+  importFlagsFromEnv,
+  importSchemaRegistry,
+} from '@tactus/import/api';
 import type { Logger, Message } from '@tactus/observability';
 import { run, runOnce, type WorkerEvents } from 'graphile-worker';
 import { Pool } from 'pg';
 import { z } from 'zod';
 import {
   authBootstrapCron,
+  authBootstrapCronName,
   parseBootstrapEmails,
 } from './jobs/auth-bootstrap.ts';
-import { deadJobsCron } from './jobs/dead-jobs.ts';
+import { createWorkerActivation } from './jobs/activation.ts';
+import { deadJobsCron, deadJobsCronName } from './jobs/dead-jobs.ts';
 
 const DatabaseUrl = z.string().regex(/^postgres(ql)?:\/\/./);
 const ImportMode = z.enum(['off', 'local']).default('off');
@@ -47,6 +53,70 @@ interface WorkerOptions {
   signals: Pick<EventEmitter, 'once' | 'off'>;
   taskHandlers: readonly TaskHandler[];
   cronHandlers: readonly CronHandler[];
+}
+
+// The admission check needs the runner's exact registrations before it can
+// open any pools. Bind the handlers only after checking the database roles.
+function builtInCrons(emails: readonly string[]) {
+  const crons: {
+    name: string;
+    bind(deps: { queue: Pool; app: Pool; log: Logger }): CronHandler;
+  }[] = [
+    {
+      name: deadJobsCronName,
+      bind: ({ queue, log }) => deadJobsCron(queue, log),
+    },
+  ];
+  if (emails.length)
+    crons.push({
+      name: authBootstrapCronName,
+      bind: ({ app }) => authBootstrapCron(emails, app),
+    });
+  return crons;
+}
+
+/**
+ * In-process adapter for isolated local imports. No CLI or service enables
+ * this automatically. Keep the normal role checks and Graphile claim path.
+ * An activation drains all eligible work and schedules no additional crons.
+ */
+export function createLocalWorkerActivation(
+  options: Omit<WorkerOptions, 'args' | 'sendNotification'>,
+) {
+  const local: WorkerOptions = {
+    env: { ...options.env },
+    args: ['--once'],
+    clock: options.clock,
+    log: options.log,
+    signals: options.signals,
+    taskHandlers: [...options.taskHandlers],
+    cronHandlers: [...options.cronHandlers],
+    ...(options.reports && { reports: options.reports }),
+    ...(options.notifyConfig && { notifyConfig: options.notifyConfig }),
+    ...(options.reportFailure && { reportFailure: options.reportFailure }),
+  };
+  const settings = parseSettings(local);
+  if (
+    'problem' in settings ||
+    settings.importMode !== 'local' ||
+    local.env.TACTUS_ENV !== 'local'
+  )
+    throw new TypeError('local worker activation requires local imports');
+  const { tasks } = importSchemaRegistry(
+    defaultImportRegistration(settings.importFlags),
+  );
+  return createWorkerActivation({
+    clock: local.clock,
+    taskHandlers: [
+      ...local.taskHandlers,
+      ...Object.values(tasks).map((task) => ({ task })),
+    ],
+    cronHandlers: [...local.cronHandlers, ...builtInCrons(settings.emails)],
+    async drain() {
+      if ((await executeWorker(local, 'activation')) !== 0)
+        throw new Error('local worker failed');
+    },
+  });
 }
 
 /** The settings, or the literal message for the first bad one. */
@@ -157,16 +227,23 @@ function listenForShutdown(signals: WorkerOptions['signals'], log: Logger) {
  * code. On `SIGTERM` or `SIGINT`, running jobs finish and no other starts. `--once` schedules no
  * cron items: graphile-worker does that only in a long-running worker.
  */
-export async function runWorker(options: WorkerOptions): Promise<number> {
+export function runWorker(options: WorkerOptions): Promise<number> {
+  return executeWorker(options, 'cli');
+}
+
+async function executeWorker(
+  options: WorkerOptions,
+  caller: 'activation' | 'cli',
+): Promise<number> {
   const { clock, log, signals, taskHandlers, cronHandlers } = options;
-  let resultFailureReported = false;
+  const queueFailure = { claim: false, result: false };
   function fail<M extends string>(
     message: Message<M>,
     fields: Record<string, unknown> = {},
   ): number {
     log.fatal(fields, message);
     // A failed result write can itself stop the runner. Don't report that stop again.
-    if (!resultFailureReported) options.reportFailure?.(message);
+    if (!queueFailure.result) options.reportFailure?.(message);
     return 1;
   }
   const settings = parseSettings(options);
@@ -232,10 +309,9 @@ export async function runWorker(options: WorkerOptions): Promise<number> {
       ],
       cronHandlers: [
         ...cronHandlers,
-        deadJobsCron(queue, log),
-        ...(settings.emails.length
-          ? [authBootstrapCron(settings.emails, app)]
-          : []),
+        ...builtInCrons(settings.emails).map((cron) =>
+          cron.bind({ queue, app, log }),
+        ),
       ],
       onCronError: () =>
         options.reportFailure?.('failed to schedule cron jobs'),
@@ -248,7 +324,7 @@ export async function runWorker(options: WorkerOptions): Promise<number> {
     // Report the original event. During shutdown Graphile omits failed writes
     // from the result, even though a job may still be locked in the queue.
     const resultFailed = () => {
-      resultFailureReported = true;
+      queueFailure.result = true;
       const message = 'failed to record a job result';
       log.error(message);
       options.reportFailure?.(message);
@@ -264,6 +340,7 @@ export async function runWorker(options: WorkerOptions): Promise<number> {
     });
     // A long-running worker retries these failures without rejecting the runner's promise.
     events.on('worker:getJob:error', ({ worker }) => {
+      queueFailure.claim = true;
       // Unless it will retry, Graphile 0.18 rejects this idle worker after the event
       // and prints the raw error via console.trace. Resolve it before that rejection.
       if (once || shuttingDown) void worker.release(true);
@@ -295,7 +372,12 @@ export async function runWorker(options: WorkerOptions): Promise<number> {
         });
       });
       await runOnce(shared);
-      return 0;
+      // Graphile may resolve despite a failed claim or result write. Keep
+      // CLI reporting semantics, but never acknowledge an uncertain drain.
+      return caller === 'activation' &&
+        (queueFailure.claim || queueFailure.result)
+        ? 1
+        : 0;
     }
     const running = await run({
       ...shared,

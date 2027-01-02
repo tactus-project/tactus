@@ -7,6 +7,7 @@ import { FixedClock, timeContext } from '@tactus/clock';
 import {
   cancelImportRunCommand,
   createImportSourceCommand,
+  defineCron,
   ensureImportProfileCommand,
   runCommand,
   setImportSourceSecretCommand,
@@ -39,9 +40,15 @@ import {
   SYNTHETIC_NOW,
   SYNTHETIC_REQUEST_ID,
 } from '@tactus/test-db/fixtures';
-import { Pool } from 'pg';
+import { Pool, type Client } from 'pg';
 import { expect, test, vi } from 'vitest';
-import { parseSettings, runWorker } from './run-worker.ts';
+import { failQueueWrite } from './fixtures/queue-failure.ts';
+import type { WorkerOccurrence } from './jobs/activation.ts';
+import {
+  createLocalWorkerActivation,
+  parseSettings,
+  runWorker,
+} from './run-worker.ts';
 
 // The only transport in this file is the synthetic in-process ChoirGenius site.
 vi.mock(import('@tactus/http-guard'), async (original) => ({
@@ -131,7 +138,7 @@ function worker() {
       destination: logs.destination,
     }),
     args: ['--once'],
-    reportFailure(message: string) {
+    reportFailure: (message: string) => {
       failures.push(message);
     },
     signals: new EventEmitter(),
@@ -171,6 +178,19 @@ dbTest(
     expect(failures).toEqual([]);
   },
 );
+
+test('on-demand imports require explicit local mode and an isolated local environment', () => {
+  const options = worker();
+  for (const env of [
+    { ...urls, TACTUS_ENV: 'local' },
+    { ...urls, TACTUS_ENV: 'staging', TACTUS_IMPORT_WORKER: 'local' },
+    { ...urls, TACTUS_ENV: 'production', TACTUS_IMPORT_WORKER: 'local' },
+  ]) {
+    expect(() => createLocalWorkerActivation({ ...options, env })).toThrow(
+      'local worker activation requires local imports',
+    );
+  }
+});
 
 test('unsafe local mode fails before opening either pool and omits input values', async () => {
   await using dir = await mkdtempDisposable(join(tmpdir(), 'tactus-import-'));
@@ -306,16 +326,35 @@ dbTest(
           "select task_identifier, attempts from graphile_worker.jobs where task_identifier like 'import.%' order by id",
         )
       ).rows;
+    const activate = createLocalWorkerActivation({ ...options, env });
     const once = async (mode?: string) => {
       await db.query(
         "update graphile_worker._private_jobs set run_at=now()-interval '1 second'",
       );
-      const result = await runWorker({
-        ...options,
-        env: { ...env, TACTUS_IMPORT_WORKER: mode },
-      });
+      if (mode === 'local') {
+        const pending = await queued();
+        const activation = await activate(
+          pending.map(({ task_identifier: task, attempts }) => ({
+            task,
+            attempts,
+            maxAttempts: 3,
+            locked: false,
+            cancelled: false,
+            orgId: ORG_A,
+            runAt: options.clock.now(),
+            wakeBy: options.clock.now().add({ minutes: 1 }),
+            urgency: 'normal',
+          })),
+        );
+        expect(activation.batch).toHaveLength(pending.length);
+      } else {
+        const result = await runWorker({
+          ...options,
+          env: { ...env, TACTUS_IMPORT_WORKER: mode },
+        });
+        expect(result).toBe(0);
+      }
       expect(failures).toEqual([]);
-      expect(result).toBe(0);
     };
     await once();
     await once('off');
@@ -352,6 +391,157 @@ dbTest(
       secretRef,
       env.TACTUS_SECRETS_KEY,
       env.TACTUS_S3_SECRET_ACCESS_KEY,
+    ]);
+  },
+);
+
+async function enqueueCron(client: Client, task: string, key?: string) {
+  const firesAt = SYNTHETIC_NOW;
+  await client.query(
+    'select graphile_worker.add_job($1, $2::json, run_at => $3, job_key => $4)',
+    [
+      task,
+      JSON.stringify({ _cron: { ts: firesAt.toString(), backfilled: false } }),
+      firesAt.toString(),
+      key ?? null,
+    ],
+  );
+  return {
+    task,
+    orgId: null,
+    firesAt,
+    runAt: firesAt,
+    wakeBy: firesAt,
+    urgency: 'urgent',
+    attempts: 0,
+    maxAttempts: 25,
+    locked: false,
+    cancelled: false,
+  } satisfies WorkerOccurrence;
+}
+
+dbTest(
+  'local activation checks each built-in cron before an interactive wake and drains it alone',
+  async ({ freshDb }) => {
+    await using dir = await mkdtempDisposable(join(tmpdir(), 'tactus-import-'));
+    const env = localEnv(dir.path, freshDb);
+    const options = worker();
+    const queue = await freshDb.worker();
+    const db = await freshDb.migrator();
+    const activate = createLocalWorkerActivation({ ...options, env });
+    const withBootstrap = createLocalWorkerActivation({
+      ...options,
+      env: { ...env, TACTUS_BOOTSTRAP_EMAILS: 'bootstrap@example.test' },
+    });
+    for (const task of ['worker.dead_jobs', 'auth.bootstrap_people']) {
+      const cron = await enqueueCron(queue, task);
+      const run = task === 'worker.dead_jobs' ? activate : withBootstrap;
+      if (task === 'auth.bootstrap_people')
+        expect((await activate([cron])).batch).toEqual([]);
+      const { firesAt, ...job } = cron;
+      await expect(
+        run([
+          { ...job, task: 'import.fetch', orgId: ORG_A },
+          { ...cron, firesAt: firesAt.add({ seconds: 1 }) },
+        ]),
+      ).rejects.toThrow(/^invalid worker occurrence$/);
+      expect(
+        (await db.query('select task_identifier from graphile_worker.jobs'))
+          .rows,
+      ).toEqual([{ task_identifier: task }]);
+      expect(await run([cron])).toMatchObject({ action: 'start', batch: [0] });
+      expect(
+        (await db.query('select task_identifier from graphile_worker.jobs'))
+          .rows,
+      ).toEqual([]);
+    }
+    expect((await db.query('select login_email from person')).rows).toEqual([
+      { login_email: 'bootstrap@example.test' },
+    ]);
+    expect(options.failures).toEqual([]);
+  },
+);
+
+for (const write of ['claim', 'result'] as const) {
+  dbTest(
+    'a failed queue ' + write + ' leaves the local drain unacknowledged',
+    async ({ freshDb }) => {
+      await using dir = await mkdtempDisposable(
+        join(tmpdir(), 'tactus-import-'),
+      );
+      const db = await freshDb.migrator();
+      const marker = canary('queue-write');
+      const cron = await enqueueCron(
+        await freshDb.worker(),
+        'worker.dead_jobs',
+        marker,
+      );
+      await failQueueWrite(db, write);
+      const { reportFailure, failures, logs, ...options } = worker();
+      const activate = createLocalWorkerActivation({
+        ...options,
+        env: localEnv(dir.path, freshDb),
+        ...(write === 'result' && { reportFailure }),
+      });
+      await expect(activate([cron])).rejects.toThrow(/^worker drain failed$/);
+      const message =
+        write === 'claim'
+          ? 'failed to acquire a job'
+          : 'failed to record a job result';
+      expect(failures).toEqual(write === 'claim' ? [] : [message]);
+      expect(logs.records()).toContainEqual(
+        expect.objectContaining({ level: 'error', msg: message }),
+      );
+      expectNoCanaries([logs.text(), failures], [marker]);
+      expect(
+        (await db.query('select attempts from graphile_worker.jobs')).rows,
+      ).toEqual([{ attempts: write === 'claim' ? 0 : 1 }]);
+      if (write === 'claim') {
+        await db.query(
+          'drop trigger synthetic_failure on graphile_worker._private_jobs',
+        );
+        expect(await activate([cron])).toMatchObject({
+          action: 'start',
+          batch: [0],
+        });
+        expect(
+          (await db.query('select attempts from graphile_worker.jobs')).rows,
+        ).toEqual([]);
+      }
+    },
+  );
+}
+
+dbTest(
+  'a handler failure with a recorded retry completes the local drain',
+  async ({ freshDb }) => {
+    await using dir = await mkdtempDisposable(join(tmpdir(), 'tactus-import-'));
+    const options = worker();
+    const marker = canary('job-failure');
+    const handler = defineCron({
+      name: 'synthetic.retry',
+      pattern: '* * * * *',
+      handler: () => Promise.reject(new Error(marker)),
+    });
+    const cron = await enqueueCron(await freshDb.worker(), handler.name);
+    const activate = createLocalWorkerActivation({
+      ...options,
+      env: localEnv(dir.path, freshDb),
+      cronHandlers: [handler],
+    });
+    expect(await activate([cron])).toMatchObject({
+      action: 'start',
+      batch: [0],
+    });
+    expect(options.failures).toEqual(['job failed']);
+    const db = await freshDb.migrator();
+    const { rows } = await db.query(
+      'select attempts, last_error, run_at > $1 as delayed, locked_at is null as released from graphile_worker.jobs',
+      [cron.runAt.toString()],
+    );
+    expectNoCanaries([options.logs.text(), options.failures, rows], [marker]);
+    expect(rows).toEqual([
+      { attempts: 1, last_error: 'job failed', delayed: true, released: true },
     ]);
   },
 );
